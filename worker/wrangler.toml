@@ -3,6 +3,10 @@ main = "worker.js"
 compatibility_date = "2024-01-01"
 workers_dev = true
 
+# Upload worker.js exactly as written. /widget.js is served from
+# widgetCode.toString(), and bundling injects helpers browsers don't have.
+no_bundle = true
+
 # Existing namespace (title LUNA_AGENTS) that holds every bot and its media
 [[kv_namespaces]]
 binding = "LUNA_CHAT_AGENTS"
