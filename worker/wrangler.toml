@@ -1,0 +1,11 @@
+name = "luna-chat-agents"
+main = "worker.js"
+compatibility_date = "2024-01-01"
+workers_dev = true
+
+# Existing namespace (title LUNA_AGENTS) that holds every bot and its media
+[[kv_namespaces]]
+binding = "LUNA_CHAT_AGENTS"
+id = "8b1255e9d12d478dbff42e264e732455"
+
+# Secret set in the Cloudflare dashboard, never committed: OPENAI_API_KEY
