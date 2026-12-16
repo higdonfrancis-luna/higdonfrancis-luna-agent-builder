@@ -110,6 +110,10 @@ h1{font-size:26px;font-weight:800;margin-bottom:4px;letter-spacing:-.5px;}h1 spa
 
 <script>
 const W='https://luna-chat-agents.adam-d1a.workers.dev';
+/* Free daily allowance: same visitor ID and limit memory as the builder page */
+const VID=(()=>{try{let v=localStorage.getItem('lca_vid');if(!v){v=crypto.randomUUID();localStorage.setItem('lca_vid',v);}return v;}catch(e){return '';}})();
+const LIMIT_MSG="You've reached today's free limit. Come back tomorrow, or talk to NOOMA about building one for your business: https://nooma.engineering/contact";
+function today(){return new Date().toISOString().slice(0,10);}
 const T={
   'gold':{theme:'dark',pri:'#D4AF37',acc:'#FFD700',border:'conic-gradient(from var(--angle),#B8860B,#FFD700,#D4AF37,#FFF8DC,#D4AF37,#FFD700,#B8860B)',spin:true,fast:false,glow:'#D4AF3740',glowShadow:'0 0 40px #D4AF3740,0 0 80px #D4AF3720',bg:'#0F0D08',head:'#141008',msg:'#18140C',actB:'#D4AF3740',actC:'#FFD700',actH:'#D4AF3718',inp:'#0D0B06',inpB:'#D4AF3725',dot:'#FFD700'},
   'chrome':{theme:'dark',pri:'#C0C0C0',acc:'#F0F0F0',border:'conic-gradient(from var(--angle),#444,#ccc,#888,#f0f0f0,#888,#ccc,#444)',spin:true,fast:false,glow:'#ffffff20',glowShadow:'0 0 40px #ffffff20',bg:'#0E0E0E',head:'#121212',msg:'#181818',actB:'#ffffff25',actC:'#ddd',actH:'#ffffff0A',inp:'#0A0A0A',inpB:'#ffffff18',dot:'#ccc'},
@@ -244,8 +248,9 @@ async function snd(txt,keepFlags){
   const qa=document.getElementById('qas');if(qa)qa.style.display='none';
   if(!keepFlags){const fl=document.querySelector('.w-flags');if(fl)fl.style.display='none';}
   addM(m,'usr');hist.push({role:'user',content:m});
+  try{if(localStorage.getItem('lca_limit_chat')===today()){addM(LIMIT_MSG,'bot');return;}}catch(e){}
   document.getElementById('typ').classList.add('on');
-  try{const r=await fetch(`${W}/chat`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({agent_id:ag.id,messages:hist})});const d=await r.json();if(d.error)throw new Error(d.error);hist.push({role:'assistant',content:d.message});addM(d.message,'bot');}catch(e){addM(`Error: ${e.message}`,'bot');}finally{document.getElementById('typ').classList.remove('on');}
+  try{const r=await fetch(`${W}/chat`,{method:'POST',headers:{'Content-Type':'application/json','X-Visitor-Id':VID},body:JSON.stringify({agent_id:ag.id,messages:hist})});const d=await r.json();if(d.limit_reached){try{localStorage.setItem('lca_limit_chat',today());}catch(e){}addM(LIMIT_MSG,'bot');return;}if(d.error)throw new Error(d.error);hist.push({role:'assistant',content:d.message});addM(d.message,'bot');}catch(e){addM(`Error: ${e.message}`,'bot');}finally{document.getElementById('typ').classList.remove('on');}
 }
 
 function addM(text,role){

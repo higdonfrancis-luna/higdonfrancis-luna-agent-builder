@@ -1,18 +1,46 @@
 // luna-chat-worker.js - Universal Chat Agent Builder
-// KV: LUNA_CHAT_AGENTS | Secret: OPENAI_API_KEY
+// KV: LUNA_CHAT_AGENTS | Rate limit: LIMITER | Secret: OPENAI_API_KEY
+
+// ── Cost guard ─────────────────────────────────────────────────
+// Public builder visitors get a small free daily allowance. Bots created
+// before 2026-12-16 (Adam's own NOOMA, Faneros and Kiefer & Kiefer bots)
+// keep chatting from any site, with no allowance.
+const SCAN_MODEL = 'gpt-6-luna';
+const CHAT_MODEL = 'gpt-6.1-terra';
+const FALLBACK_MODEL = 'gpt-6.2-sol'; // used once if the cheaper model errors
+const BUILDER_ORIGIN = /^https:\/\/([a-z0-9-]+--)?areopagus-ai-agent\.netlify\.app$/;
+const LEGACY_AGENTS = new Set([
+  '09a4756a-3d9d-4af5-93d7-cb7c259a586b', '0f426b31-504b-41f5-a37d-c3bbd2b49f37', '24257959-0eda-4a8a-a084-5cdfb3796c31',
+  '24456867-eb88-4b20-99d4-cbd92058654d', '3d3672f7-c1c5-4ad4-8568-60d63c45d94a', '4622989c-7e31-4d3f-a03b-4ed7589d2576',
+  '544d0314-67e5-465a-8a7c-d1988ba7881f', '5bd6cef0-88f1-4db3-a6e3-4671920f393f', '619987c5-4fa1-4286-b88c-bd3ed8d8d0d0',
+  '680cc4b3-6184-4747-a34b-2f70e4b2bc3a', '696fe597-4146-482a-a876-3f231f757300', '8237f017-e6fc-4c48-8471-b71e6dba3a05',
+  '8b8c4233-9f64-4200-acfb-41949ca9a87e', 'ac1f89e6-2e4c-4949-917e-c707f9670f26', 'b27cb9a0-f8bd-486d-841b-ad0d9e28fc9b',
+  'c48cc02f-989e-4df7-bd67-3f88833b650d', 'ce14e572-59a0-4a99-a550-4f48b7ab3610', 'd7d83bee-825e-4cab-834a-618eaca3cbd1',
+  'e7b1506e-44e9-4099-82b5-e2d3d5b9e193', 'f8d43e8c-f01c-46ba-8825-2ba1a1d13f05', 'ffccd854-cdb0-492b-81e2-d5ae04006cfb',
+]);
+const VISITOR_DAILY = { scan: 2, create: 2, chat: 25 }; // per browser and per network address
+const AGENT_DAILY_CHATS = 200;
+const BUILDER_DAILY = { scan: 300, chat: 2000 }; // all builder visitors together
+const LIMIT_MESSAGE = "You've reached today's free limit. Come back tomorrow, or talk to NOOMA about building one for your business: https://nooma.engineering/contact";
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
-    const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type' };
+    const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, X-Visitor-Id' };
     if (request.method === 'OPTIONS') return new Response(null, { headers: cors });
     const json = (data, s = 200) => new Response(JSON.stringify(data), { status: s, headers: { ...cors, 'Content-Type': 'application/json' } });
+    const limitReached = () => json({ error: LIMIT_MESSAGE, limit_reached: true }, 429);
+    const slowDown = () => json({ error: 'Too many requests. Please wait a minute and try again.' }, 429);
+    const burstOk = async () => (await env.LIMITER.limit({ key: request.headers.get('CF-Connecting-IP') || 'unknown' })).success;
 
     try {
       if (path === '/fetch-site' && request.method === 'POST') {
         const { url: siteUrl } = await request.json();
         if (!siteUrl) return json({ error: 'URL required' }, 400);
+        if (!(await burstOk())) return slowDown();
+        const quota = quotaKeys('scan', request);
+        if (await overQuota(env, quota)) return limitReached();
         const normalized = siteUrl.startsWith('http') ? siteUrl : `https://${siteUrl}`;
         const res = await fetch(normalized, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ChatBuilder/1.0)' }, redirect: 'follow' });
         if (!res.ok) return json({ error: `Failed to fetch: ${res.status}` }, 400);
@@ -26,7 +54,9 @@ export default {
         const subs = await Promise.allSettled(toF.map(async link => { const full = link.startsWith('http') ? link : `${normalized}${link}`; const r = await fetch(full, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ChatBuilder/1.0)' }, redirect: 'follow' }); if (!r.ok) return null; return { url: link, content: cleanHtml(await r.text()) }; }));
         const pages = [{ url: '/', name: 'homepage', content: cleanHtml(html) }, ...subs.filter(r => r.status === 'fulfilled' && r.value).map(r => r.value)];
         const combined = pages.map(p => `=== ${p.url} ===\n${p.content}`).join('\n\n').substring(0, 60000);
+        await spendQuota(env, quota);
         const extraction = await callLLM(env, {
+          model: SCAN_MODEL,
           system: `You analyze websites and extract business information. Return ONLY valid JSON:\n{"business_name":"string","industry":"string","phone":"string or null","address":"string or null","services":["array"],"description":"2-3 sentences","suggested_quick_actions":["4 button labels"],"vibe":"one word"}\nNo text outside JSON.`,
           messages: [{ role: 'user', content: combined }], maxTokens: 3000, jsonMode: true,
         });
@@ -35,6 +65,9 @@ export default {
       }
 
       if (path === '/create-agent' && request.method === 'POST') {
+        if (!(await burstOk())) return slowDown();
+        const quota = quotaKeys('create', request);
+        if (await overQuota(env, quota)) return limitReached();
         const body = await request.json(); const id = crypto.randomUUID();
         const agent = {
           id, created_at: new Date().toISOString(),
@@ -52,6 +85,7 @@ export default {
           system_prompt: buildSystemPrompt(body),
         };
         await env.LUNA_CHAT_AGENTS.put(`agent:${id}`, JSON.stringify(agent));
+        await spendQuota(env, quota);
         return json({ success: true, id, agent });
       }
 
@@ -65,14 +99,24 @@ export default {
       if (path === '/chat' && request.method === 'POST') {
         const { agent_id, messages } = await request.json();
         if (!agent_id || !messages) return json({ error: 'agent_id and messages required' }, 400);
+        let quota = null;
+        if (!LEGACY_AGENTS.has(agent_id)) {
+          // New bots only chat inside the builder's own preview, never on other sites
+          if (!BUILDER_ORIGIN.test(request.headers.get('Origin') || '')) return json({ error: 'This bot only runs in the builder preview.' }, 403);
+          if (!(await burstOk())) return slowDown();
+          quota = quotaKeys('chat', request, agent_id);
+          if (await overQuota(env, quota)) return limitReached();
+        }
         const ad = await env.LUNA_CHAT_AGENTS.get(`agent:${agent_id}`);
         if (!ad) return json({ error: 'Agent not found' }, 404);
         const agent = JSON.parse(ad);
-        const response = await callLLM(env, { system: agent.system_prompt + CHAT_FORMAT_RULES, messages: messages.slice(-20), maxTokens: 1500 });
+        if (quota) await spendQuota(env, quota);
+        const response = await callLLM(env, { model: CHAT_MODEL, system: agent.system_prompt + CHAT_FORMAT_RULES, messages: messages.slice(-20), maxTokens: 1500 });
         return json({ message: response });
       }
 
       if (path === '/upload-media' && request.method === 'POST') {
+        if (!(await burstOk())) return slowDown();
         const { data, type } = await request.json();
         if (!data) return json({ error: 'Data required' }, 400);
         const key = `${type || 'photo'}:${crypto.randomUUID()}`;
@@ -136,9 +180,45 @@ FORMATTING:
 - Reply in plain text. No headers, bullet lists, tables or markdown links.
 - Write any link as a bare URL.`;
 
-async function callLLM(env, { system, messages, maxTokens = 1500, jsonMode = false }) {
+// Daily counters live in KV under quota:{day}:... and expire after two days.
+function quotaKeys(kind, request, agentId) {
+  const day = new Date().toISOString().slice(0, 10);
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const visitor = (request.headers.get('X-Visitor-Id') || '').slice(0, 64);
+  const keys = [{ key: `quota:${day}:${kind}:ip:${ip}`, max: VISITOR_DAILY[kind] }];
+  if (visitor) keys.push({ key: `quota:${day}:${kind}:v:${visitor}`, max: VISITOR_DAILY[kind] });
+  if (agentId) keys.push({ key: `quota:${day}:chat:agent:${agentId}`, max: AGENT_DAILY_CHATS });
+  if (BUILDER_DAILY[kind]) keys.push({ key: `quota:${day}:${kind}:all`, max: BUILDER_DAILY[kind] });
+  return keys;
+}
+
+async function readCount(env, key) {
+  return parseInt(await env.LUNA_CHAT_AGENTS.get(key) || '0', 10);
+}
+
+async function overQuota(env, keys) {
+  const counts = await Promise.all(keys.map(k => readCount(env, k.key)));
+  return counts.some((c, i) => c >= keys[i].max);
+}
+
+async function spendQuota(env, keys) {
+  await Promise.all(keys.map(async k => {
+    const n = await readCount(env, k.key);
+    await env.LUNA_CHAT_AGENTS.put(k.key, String(n + 1), { expirationTtl: 172800 });
+  }));
+}
+
+async function callLLM(env, { model, system, messages, maxTokens = 1500, jsonMode = false }) {
+  try {
+    return await callModel(env, model, { system, messages, maxTokens, jsonMode });
+  } catch (err) {
+    return await callModel(env, FALLBACK_MODEL, { system, messages, maxTokens, jsonMode });
+  }
+}
+
+async function callModel(env, model, { system, messages, maxTokens, jsonMode }) {
   const body = {
-    model: 'gpt-6.2-sol',
+    model,
     reasoning_effort: 'low',
     max_completion_tokens: maxTokens, // reasoning tokens count against this cap
     messages: [{ role: 'system', content: system }, ...messages],
