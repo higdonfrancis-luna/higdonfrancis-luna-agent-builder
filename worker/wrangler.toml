@@ -13,3 +13,10 @@ binding = "LUNA_CHAT_AGENTS"
 id = "8b1255e9d12d478dbff42e264e732455"
 
 # Secret set in the Cloudflare dashboard, never committed: OPENAI_API_KEY
+
+# Burst guard: at most 10 paid or upload requests a minute per network address
+[[unsafe.bindings]]
+name = "LIMITER"
+type = "ratelimit"
+namespace_id = "1002"
+simple = { limit = 10, period = 60 }
